@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>订单库 created_at 索引在线运维台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body data-phase="loading">
+<header class="topbar">
+  <div class="topbar-inner">
+    <div>
+      <h1>订单库 · 创建时间索引在线运维台</h1>
+      <p class="subtitle">
+        <code>CREATE INDEX CONCURRENTLY</code> 在线补索引：构建等待旧事务期间，新订单仍可正常提交。
+        页面状态每次刷新均由 PostgreSQL 系统目录与 <code>pg_stat_activity</code> 实时对账得出。
+      </p>
+    </div>
+    <div class="chips">
+      <span id="db-chip" class="chip chip-unknown">数据库：检测中…</span>
+      <span id="worker-chip" class="chip chip-unknown">执行器：检测中…</span>
+      <span class="chip chip-muted">自动刷新 1.5s</span>
+    </div>
+  </div>
+</header>
+
+<div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+<main class="layout">
+
+  <!-- ===================== 事务 / 接单 ===================== -->
+  <section class="card" id="tx-card">
+    <h2><span class="step">1</span>订单事务 / 接单不中断</h2>
+
+    <div class="action-block">
+      <h3>暂留一笔订单事务（先不提交）</h3>
+      <p class="hint">
+        点击后由执行器开启一个事务并 INSERT 一笔订单，然后保持
+        <code>idle in transaction</code>。这个旧事务会挡住并发建索引的“等待旧事务”阶段，
+        但不会挡住其它新事务写入订单。
+      </p>
+      <div class="btn-row">
+        <button id="btn-hold-begin" data-testid="hold-begin" class="btn btn-primary">
+          开启事务并写入订单（暂不提交）
+        </button>
+        <button id="btn-hold-commit" data-testid="hold-commit" class="btn btn-success" disabled>
+          提交暂留订单
+        </button>
+        <button id="btn-hold-rollback" data-testid="hold-rollback" class="btn btn-ghost" disabled>
+          回滚暂留订单
+        </button>
+      </div>
+      <div id="hold-panel" class="detail-panel hidden" data-testid="hold-panel"></div>
+    </div>
+
+    <div class="action-block">
+      <h3>另开一个事务写入订单（立即提交）</h3>
+      <p class="hint">
+        每次点击都使用全新的数据库连接/事务，INSERT 后立即 COMMIT。
+        即使索引正在构建、正在等待上面的旧事务，这里也应当毫秒级成功。
+      </p>
+      <div class="btn-row">
+        <button id="btn-quick-order" data-testid="quick-order" class="btn btn-primary">
+          另开事务写入并提交一笔订单
+        </button>
+      </div>
+      <div id="quick-result" class="quick-result" data-testid="quick-result"></div>
+    </div>
+
+    <div class="action-block">
+      <h3>最近已提交订单</h3>
+      <div class="table-wrap">
+        <table id="recent-orders" data-testid="recent-orders">
+          <thead>
+          <tr><th>ID</th><th>订单号</th><th>客户</th><th class="num">金额</th><th>状态</th><th>创建时间</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="hint">订单总数：<strong id="order-count">-</strong>（未提交的暂留订单不会出现在这里）</p>
+    </div>
+  </section>
+
+  <!-- ===================== 索引运维 ===================== -->
+  <section class="card" id="index-card">
+    <h2><span class="step">2</span>创建时间索引：发起 / 取消 / 清理 / 重试</h2>
+
+    <div class="status-row">
+      <span id="phase-badge" data-testid="phase-badge" data-phase="loading" class="badge badge-muted">
+        状态读取中…
+      </span>
+    </div>
+
+    <dl class="meta-grid" id="index-meta" data-testid="index-meta"></dl>
+
+    <div class="btn-row index-actions">
+      <button id="btn-index-create" data-testid="index-create" class="btn btn-primary">
+        发起建索引
+      </button>
+      <button id="btn-index-retry" data-testid="index-retry" class="btn btn-warn" disabled>
+        重试建索引
+      </button>
+      <button id="btn-index-cancel" data-testid="index-cancel" class="btn btn-danger" disabled>
+        取消构建
+      </button>
+      <button id="btn-index-cleanup" data-testid="index-cleanup" class="btn btn-danger-outline" disabled>
+        清理无效索引
+      </button>
+    </div>
+    <p id="action-guidance" class="guidance" data-testid="action-guidance"></p>
+
+    <div id="build-panel" class="detail-panel hidden" data-testid="build-panel"></div>
+
+    <div class="blockers-wrap">
+      <h3>旧事务 / 锁等待实况</h3>
+      <p class="hint" id="blockers-hint"></p>
+      <div class="table-wrap">
+        <table id="blockers-table" data-testid="blockers-table">
+          <thead>
+          <tr><th>PID</th><th>来源</th><th>状态</th><th class="num">事务时长</th><th>等待事件</th><th>判定</th><th>当前语句</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="commands-wrap">
+      <h3>操作记录（ops_command）</h3>
+      <ul id="command-log" class="command-log" data-testid="command-log"></ul>
+    </div>
+  </section>
+</main>
+
+<section class="card raw-card">
+  <details>
+    <summary>数据库实况原始 JSON（重启 web 后这里仍应反映 pg_index / pg_stat_activity 的真实状态）</summary>
+    <pre id="raw-json" data-testid="raw-json"></pre>
+  </details>
+</section>
+
+<footer class="footer">
+  <p>
+    推荐验证路径：① 开启暂留事务 → ② 发起建索引（状态变为“等待旧事务”）→
+    连续点“发起建索引”验证沿用在途任务 → 多次“另开事务写入订单”验证接单不中断 →
+    取消构建 → 看到无效索引残留、重试被禁用 → 清理（如被旧事务挡住，请先提交/回滚暂留订单）→
+    清理完成后重试 → 成功。<code>docker compose restart web</code> 后状态不丢失、按库实况重建。
+  </p>
+</footer>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
