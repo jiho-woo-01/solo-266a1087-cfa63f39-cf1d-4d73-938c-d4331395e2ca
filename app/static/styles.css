@@ -164,6 +164,29 @@ code {
   border-radius: 9px; padding: 9px 13px;
 }
 
+/* ---- order-number floor ---- */
+.floor-form { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.text-input {
+  flex: 1 1 260px; max-width: 340px; border: 1px solid var(--line);
+  border-radius: 9px; padding: 9px 12px; font-size: .92rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--ink); background: #fff;
+}
+.text-input:focus { outline: 2px solid #93c5fd; outline-offset: 1px; border-color: #93c5fd; }
+.floor-panel { margin-top: 12px; }
+.floor-panel .kv { grid-template-columns: 96px 1fr; }
+.floor-note {
+  margin-top: 8px; padding: 7px 10px; border-radius: 8px;
+  background: var(--warn-bg); border: 1px solid #fcd34d; color: #92400e;
+  font-size: .84rem;
+}
+.hold-receipt {
+  margin-top: 10px; border-radius: 10px; padding: 11px 14px;
+  background: var(--warn-bg); border: 1px solid #fcd34d; color: #92400e;
+  font-size: .88rem;
+}
+.hold-receipt strong { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
 .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
 table { border-collapse: collapse; width: 100%; font-size: .84rem; }
 th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }

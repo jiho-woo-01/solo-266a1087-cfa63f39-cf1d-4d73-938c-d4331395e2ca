@@ -54,6 +54,26 @@
     </div>
 
     <div class="action-block">
+      <h3>发号下限（财务回单恢复后防重号）</h3>
+      <p class="hint">
+        订单库从旧备份恢复后，库中可能缺少回单上已有的订单号。请值班员填写
+        <strong>财务回单上最大的 SO 订单号</strong>，之后新发出的订单号都会
+        严格大于该下限。下限<strong>只升不降</strong>，并发登记时取最大值，
+        存入数据库，<code>docker compose restart web</code> 后仍继续显示并使用。
+        下限登记不受暂留事务阻挡，快单照常提交。
+      </p>
+      <div class="floor-form">
+        <input id="floor-input" data-testid="floor-input" class="text-input"
+               type="text" autocomplete="off" spellcheck="false"
+               placeholder="SO000000201234" aria-label="回单上最大的 SO 订单号">
+        <button id="btn-floor-set" data-testid="floor-set" class="btn btn-warn">
+          登记发号下限
+        </button>
+      </div>
+      <div id="floor-panel" class="detail-panel floor-panel" data-testid="floor-panel"></div>
+    </div>
+
+    <div class="action-block">
       <h3>另开一个事务写入订单（立即提交）</h3>
       <p class="hint">
         每次点击都使用全新的数据库连接/事务，INSERT 后立即 COMMIT。
@@ -144,6 +164,11 @@
     连续点“发起建索引”验证沿用在途任务 → 多次“另开事务写入订单”验证接单不中断 →
     取消构建 → 看到无效索引残留、重试被禁用 → 清理（如被旧事务挡住，请先提交/回滚暂留订单）→
     清理完成后重试 → 成功。<code>docker compose restart web</code> 后状态不丢失、按库实况重建。
+  </p>
+  <p>
+    发号下限验证：暂留一笔订单后登记更高的回单号（仍可立即成功）→ 暂留事务提交时若原号
+    不高于下限，提交回执会给出原号与新号 → 之后“另开事务写入订单”与新的暂留订单都拿到
+    高于下限的号 → <code>docker compose restart web</code> 后下限照常显示并生效。
   </p>
 </footer>
 

@@ -30,9 +30,15 @@ from common import (
     HOLD_APP,
     INDEX_NAME,
     WORKER_CTRL_APP,
+    OrderNoExhausted,
+    allocate_order_no,
+    allocate_order_no_autocommit,
     connect,
     ensure_schema,
     fetch_activities,
+    format_order_no,
+    insert_order,
+    order_no_value,
     wait_for_database,
 )
 
@@ -232,18 +238,13 @@ def handle_hold_begin(command_id: int, params: dict) -> None:
             customer = (params or {}).get("customer_name") or random.choice(CUSTOMERS)
             amount = float((params or {}).get("amount")
                            or round(random.uniform(19.9, 1999.0), 2))
+            # Reserve the number in its own short committed transaction BEFORE
+            # opening this long-lived one: the counter row lock is released at
+            # once, so quick orders and floor registrations never wait for the
+            # held transaction.  On exhaustion nothing is inserted.
+            order_no = allocate_order_no_autocommit()
             with hold_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO orders(order_no, customer_name, amount, status)
-                    VALUES ('SO' || lpad(nextval('orders_id_seq')::text, 12, '0'),
-                            %s, %s, 'held')
-                    RETURNING id, order_no, amount::float8, customer_name,
-                              created_at::text
-                    """,
-                    (customer, amount),
-                )
-                oid, order_no, amt, cname, created_at = cur.fetchone()
+                order = insert_order(cur, customer, amount, "held", order_no=order_no)
                 pid = hold_conn.get_backend_pid()
                 cur.execute(
                     "SELECT backend_start::text FROM pg_stat_activity "
@@ -251,12 +252,22 @@ def handle_hold_begin(command_id: int, params: dict) -> None:
                 )
                 backend_start = cur.fetchone()[0]
             # Transaction intentionally left UNCOMMITTED.
-            order = {"id": oid, "order_no": order_no, "amount": amt,
-                     "customer_name": cname, "created_at": created_at}
             _save_hold_row(pid, backend_start, order, "open")
             finish_command(command_id, "done",
                            {"held": True, "pid": pid, "order": order})
-            log(f"held transaction pid={pid} order={order_no} left uncommitted")
+            log(f"held transaction pid={pid} order={order['order_no']} "
+                "left uncommitted")
+        except OrderNoExhausted as exc:
+            try:
+                hold_conn.rollback()
+                hold_conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            hold_conn = None
+            finish_command(command_id, "failed",
+                           result={"code": "ORDER_NO_EXHAUSTED"},
+                           error=str(exc))
+            log(f"hold_begin refused: {exc}")
         except Exception:
             # If insert failed, rollback so the connection stays usable/clean.
             try:
@@ -274,18 +285,82 @@ def handle_hold_commit(command_id: int) -> None:
                            error="当前没有存活的暂留事务（可能已随重启被数据库回滚）")
             return
         pid = hold_conn.get_backend_pid()
-        with hold_conn.cursor() as cur:
-            cur.execute(
-                "SELECT order_id FROM ops_hold WHERE id=1 AND status='open'"
-            )
-            row = cur.fetchone()
-            if row and row[0] is not None:
-                cur.execute("UPDATE orders SET status='created' WHERE id=%s",
-                            (row[0],))
-        hold_conn.commit()
+        renumbered = None
+        row = None
+        try:
+            with hold_conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT order_id, order_no, amount::float8 AS amount,
+                           customer_name
+                      FROM ops_hold WHERE id=1 AND status='open'
+                    """
+                )
+                row = cur.fetchone()
+                if row and row["order_id"] is not None:
+                    original_no = row["order_no"]
+                    original_value = order_no_value(original_no)
+                    # FOR SHARE pins the floor for the duration of this commit,
+                    # so a floor registered concurrently either lands before
+                    # this check or waits for this short transaction; the order
+                    # can never commit at or below a floor that takes effect
+                    # before it.  (An idle hold never holds this lock.)
+                    cur.execute(
+                        "SELECT floor_no FROM ops_order_number WHERE id=1 "
+                        "FOR SHARE"
+                    )
+                    floor_row = cur.fetchone()
+                    floor_value = int(floor_row["floor_no"]) if floor_row else 0
+                    # A floor registered after this order was held outranks the
+                    # number it had reserved: renumber above the floor and
+                    # record the swap in the commit receipt.
+                    if original_value is None or original_value <= floor_value:
+                        new_no = allocate_order_no(cur)
+                        cur.execute(
+                            "UPDATE orders SET order_no=%s, status='created' "
+                            "WHERE id=%s",
+                            (new_no, row["order_id"]),
+                        )
+                        renumbered = {
+                            "old_order_no": original_no,
+                            "new_order_no": new_no,
+                            "floor_order_no": format_order_no(floor_value),
+                            "order_id": row["order_id"],
+                        }
+                    else:
+                        cur.execute(
+                            "UPDATE orders SET status='created' WHERE id=%s",
+                            (row["order_id"],),
+                        )
+            hold_conn.commit()
+        except OrderNoExhausted as exc:
+            # Cannot issue a number above the floor: roll back, so this order
+            # does not enter the database at all.
+            try:
+                hold_conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            _close_hold("rolled_back")
+            finish_command(command_id, "failed",
+                           result={"code": "ORDER_NO_EXHAUSTED",
+                                   "old_order_no": row["order_no"]
+                                   if row else None},
+                           error=str(exc))
+            log(f"hold commit refused: {exc}")
+            return
         order_info = _close_hold("committed")
-        finish_command(command_id, "done",
-                       {"committed": True, "pid": pid, **(order_info or {})})
+        if renumbered:
+            # The receipt's primary order_no is the number actually stored.
+            order_info = dict(order_info or {})
+            order_info["order_no"] = renumbered["new_order_no"]
+        finish_command(command_id, "done", {
+            "committed": True, "pid": pid,
+            "renumbered": renumbered,
+            **(order_info or {}),
+        })
+        if renumbered:
+            log(f"hold committed with renumbered order: "
+                f"{renumbered['old_order_no']} -> {renumbered['new_order_no']}")
 
 
 def handle_hold_rollback(command_id: int) -> None:

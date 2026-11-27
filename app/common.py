@@ -27,6 +27,242 @@ BUILDER_APP = "order-index-builder"
 CLEANER_APP = "order-index-cleaner"
 WORKER_CTRL_APP = "order-worker-ctrl"
 
+# ---------------------------------------------------------------------------
+# Order numbering
+#
+# New orders keep the historical "SO" + 12 digits format.  The last allocated
+# number and the operator-set floor live in the single-row table
+# ``ops_order_number`` so that:
+#   * the floor survives web/worker restarts (it is database state);
+#   * concurrent registrations atomically collapse to the maximum floor;
+#   * allocation is a short row UPDATE, so it never waits for the long-lived
+#     held transaction (that transaction never touches this row).
+# ---------------------------------------------------------------------------
+ORDER_NO_PREFIX = "SO"
+ORDER_NO_DIGITS = 12
+ORDER_NO_MAX = 10 ** ORDER_NO_DIGITS - 1
+SCHEMA_LOCK_KEY = 728190341
+
+_ORDER_NO_INPUT_RE = re.compile(r"^(?:SO)?(\d{1,12})$", re.IGNORECASE)
+_ORDER_NO_RE = re.compile(r"^SO(\d{12})$", re.IGNORECASE)
+
+
+class OrderNoError(RuntimeError):
+    """Base class for order-number problems."""
+
+
+class InvalidOrderNo(OrderNoError):
+    """The operator supplied something that is not a usable SO order number."""
+
+
+class OrderNoExhausted(OrderNoError):
+    """SO + 12 digits has no number left."""
+
+
+def format_order_no(value: int) -> str:
+    if not isinstance(value, int) or isinstance(value, bool) \
+            or value < 0 or value > ORDER_NO_MAX:
+        raise InvalidOrderNo(
+            f"订单号超出范围：应为 0 到 {ORDER_NO_MAX}（SO 加 12 位数字）")
+    return f"{ORDER_NO_PREFIX}{value:0{ORDER_NO_DIGITS}d}"
+
+
+def parse_order_no(raw) -> int:
+    """Normalise an operator-supplied floor to its numeric part.
+
+    Accepts ``SO000000201234``, ``000000201234``, ``201234`` or an integer.
+    The *issued* numbers always keep the canonical SO + 12 digits format.
+    """
+    if raw is None:
+        raise InvalidOrderNo("请填写回单上最大的 SO 订单号")
+    if isinstance(raw, bool):
+        raise InvalidOrderNo("订单号格式应为 SO 加 12 位数字，例如 SO000000201234")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, float):
+        if not raw.is_integer():
+            raise InvalidOrderNo("订单号必须是整数（SO 加 12 位数字）")
+        value = int(raw)
+    else:
+        text = str(raw).strip().upper()
+        if not text:
+            raise InvalidOrderNo("请填写回单上最大的 SO 订单号")
+        match = _ORDER_NO_INPUT_RE.match(text)
+        if not match:
+            raise InvalidOrderNo(
+                "订单号格式应为 SO 加 12 位数字，例如 SO000000201234")
+        value = int(match.group(1))
+    if value < 0 or value > ORDER_NO_MAX:
+        raise InvalidOrderNo(
+            f"订单号超出范围：最多 {ORDER_NO_MAX}（SO 加 12 位数字）")
+    return value
+
+
+def order_no_value(order_no) -> int | None:
+    """Numeric part of an existing order number, or None if it is not SO+12."""
+    if order_no is None:
+        return None
+    match = _ORDER_NO_RE.match(str(order_no).strip())
+    return int(match.group(1)) if match else None
+
+
+def read_number_state(cur) -> dict:
+    """Current floor / last allocated number, straight from the database."""
+    cur.execute(
+        """
+        SELECT floor_no,
+               last_no,
+               floor_updated_at::text AS floor_updated_at,
+               to_char(floor_updated_at, 'YYYY-MM-DD HH24:MI:SS')
+                   AS floor_updated_text
+          FROM ops_order_number
+         WHERE id = 1
+        """
+    )
+    row = cur.fetchone()
+    if row is None:
+        floor_no, last_no, updated_at, updated_text = 0, 0, None, None
+    elif isinstance(row, dict):
+        floor_no, last_no = int(row["floor_no"]), int(row["last_no"])
+        updated_at = row["floor_updated_at"]
+        updated_text = row["floor_updated_text"]
+    else:
+        floor_no, last_no = int(row[0]), int(row[1])
+        updated_at, updated_text = row[2], row[3]
+
+    highest = max(floor_no, last_no)
+    exhausted = highest >= ORDER_NO_MAX
+    next_value = None if exhausted else highest + 1
+    return {
+        "floor_value": floor_no,
+        "floor_order_no": format_order_no(floor_no),
+        "last_value": last_no,
+        "last_order_no": format_order_no(last_no),
+        "next_value": next_value,
+        "next_order_no": format_order_no(next_value) if next_value is not None else None,
+        "exhausted": exhausted,
+        "max_order_no": format_order_no(ORDER_NO_MAX),
+        "prefix": ORDER_NO_PREFIX,
+        "digits": ORDER_NO_DIGITS,
+        "floor_updated_at": updated_at,
+        "floor_updated_text": updated_text,
+    }
+
+
+def allocate_order_no(cur) -> str:
+    """Reserve the next number > effective floor using an existing cursor.
+
+    The caller owns the transaction.  ``last_no`` and ``floor_no`` are advanced
+    with ``GREATEST`` under the row lock, so concurrent allocations/registrations
+    are serialised and can never hand out a number <= the floor.
+
+    Raises :class:`OrderNoExhausted` *before* consuming anything when the
+    SO + 12 digit space is used up; the caller must then abort the insert.
+    """
+    cur.execute(
+        """
+        UPDATE ops_order_number
+           SET last_no = GREATEST(last_no, floor_no) + 1,
+               updated_at = now()
+         WHERE id = 1
+           AND GREATEST(last_no, floor_no) < %s
+        RETURNING last_no
+        """,
+        (ORDER_NO_MAX,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        raise OrderNoExhausted(
+            f"发号失败：SO 订单号已用尽（最大号 {format_order_no(ORDER_NO_MAX)}），"
+            "本次订单未入库")
+    value = int(row["last_no"] if isinstance(row, dict) else row[0])
+    return format_order_no(value)
+
+
+def allocate_order_no_autocommit() -> str:
+    """Reserve a number in its own short committed transaction.
+
+    Used by the held transaction *before* it goes idle: the counter row lock
+    must be released immediately so quick orders never wait for the hold.
+    """
+    conn = connect(autocommit=True)
+    try:
+        with conn.cursor() as cur:
+            return allocate_order_no(cur)
+    finally:
+        conn.close()
+
+
+def insert_order(cur, customer_name, amount, status: str = "created",
+                 order_no: str | None = None) -> dict:
+    """INSERT one order, allocating a number above the floor when not given.
+
+    Raising :class:`OrderNoExhausted` happens before the INSERT, so the caller
+    simply aborts the transaction: nothing is written to ``orders``.
+    """
+    if order_no is None:
+        order_no = allocate_order_no(cur)
+    cur.execute(
+        """
+        INSERT INTO orders(order_no, customer_name, amount, status)
+        VALUES (%s, %s, %s, %s)
+        RETURNING id, order_no, amount::float8 AS amount, customer_name,
+                  status, created_at::text AS created_at
+        """,
+        (order_no, customer_name, amount, status),
+    )
+    row = cur.fetchone()
+    if isinstance(row, dict):
+        return dict(row)
+    return {
+        "id": row[0], "order_no": row[1], "amount": row[2],
+        "customer_name": row[3], "status": row[4], "created_at": row[5],
+    }
+
+
+def register_floor(value: int) -> dict:
+    """Atomically raise the floor; a lower value is a no-op (never lowers).
+
+    Concurrent registrations serialise on the single row and the effective
+    floor is the maximum submitted value.
+    """
+    conn = connect()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT floor_no FROM ops_order_number WHERE id = 1 FOR UPDATE"
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise RuntimeError("ops_order_number 尚未初始化，无法登记发号下限")
+            previous = int(row["floor_no"])
+            effective = max(previous, value)
+            if effective > previous:
+                cur.execute(
+                    """
+                    UPDATE ops_order_number
+                       SET floor_no = %s,
+                           last_no = GREATEST(last_no, %s),
+                           floor_updated_at = now(),
+                           updated_at = now()
+                     WHERE id = 1
+                    """,
+                    (effective, effective),
+                )
+            state = read_number_state(cur)
+        conn.commit()
+        return {
+            "previous_floor_value": previous,
+            "previous_floor_order_no": format_order_no(previous),
+            "raised": effective > previous,
+            **state,
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
 DEFAULT_DSN = "postgresql://orders:orders@127.0.0.1:5432/ordersdb"
 
 # Matches both "CREATE INDEX CONCURRENTLY ..." and plain "CREATE INDEX ...".
@@ -101,12 +337,51 @@ CREATE TABLE IF NOT EXISTS ops_meta (
     value      JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Order-number allocation state (single row).  `floor_no` is the operator-set
+-- lower bound: every newly issued number is strictly greater than it.  It only
+-- ever grows.  `last_no` is the last number handed out.  Both live in the
+-- database so a web/worker restart keeps the effective floor.
+CREATE TABLE IF NOT EXISTS ops_order_number (
+    id               SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    floor_no         BIGINT NOT NULL DEFAULT 0
+                     CHECK (floor_no BETWEEN 0 AND 999999999999),
+    last_no          BIGINT NOT NULL DEFAULT 0
+                     CHECK (last_no BETWEEN 0 AND 999999999999),
+    floor_updated_at TIMESTAMPTZ,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Guarantee the single counter row exists.  On first initialisation
+-- `last_no` starts from the highest SO number already in `orders` so a docker
+-- setup with sample data never re-issues a number.  Guarded on `orders`
+-- existing so a bare database can still be initialised.
+DO $$
+DECLARE seed BIGINT := 0;
+BEGIN
+    IF to_regclass('public.orders') IS NOT NULL THEN
+        SELECT COALESCE(max(substring(order_no FROM 3)::BIGINT), 0)
+          INTO seed
+          FROM orders
+         WHERE order_no ~ '^SO[0-9]{12}$';
+    END IF;
+    INSERT INTO ops_order_number (id, floor_no, last_no)
+    VALUES (1, 0, seed)
+    ON CONFLICT (id) DO NOTHING;
+END $$;
 """
 
 
 def ensure_schema(conn) -> None:
+    # web (multiple gunicorn workers) and worker may run this concurrently.
+    # A session advisory lock serialises CREATE TABLE IF NOT EXISTS so the
+    # race cannot surface as "duplicate key / relation already exists".
     with conn.cursor() as cur:
-        cur.execute(SCHEMA_SQL)
+        cur.execute("SELECT pg_advisory_lock(%s)", (SCHEMA_LOCK_KEY,))
+        try:
+            cur.execute(SCHEMA_SQL)
+        finally:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (SCHEMA_LOCK_KEY,))
     conn.commit()
 
 
@@ -286,6 +561,8 @@ def collect_status(conn=None) -> dict:
             cur.execute("SELECT count(*)::bigint AS n FROM orders")
             order_count = cur.fetchone()["n"]
 
+            number_state = read_number_state(cur)
+
             cur.execute(
                 """
                 SELECT id, order_no, customer_name,
@@ -326,6 +603,7 @@ def collect_status(conn=None) -> dict:
             "build": build_view,
             "cleanup_session": drop_view,
             "hold": hold,
+            "numbering": number_state,
             "blockers": blockers,
             "commands": commands,
             "worker": worker,

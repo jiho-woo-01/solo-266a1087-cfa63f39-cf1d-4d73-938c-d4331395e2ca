@@ -18,9 +18,15 @@ from flask import Flask, jsonify, render_template, request
 
 from common import (
     INDEX_NAME,
+    InvalidOrderNo,
+    OrderNoExhausted,
+    collect_status,
     connect,
     ensure_schema,
-    collect_status,
+    format_order_no,
+    insert_order,
+    parse_order_no,
+    register_floor,
     wait_for_database,
 )
 
@@ -75,6 +81,9 @@ def hold_begin():
             "amount": body.get("amount"),
         }, wait=True, timeout=30)
         return jsonify(ok=True, **(result or {}))
+    except OrderNoExhausted as exc:
+        return jsonify(ok=False, error={
+            "code": "ORDER_NO_EXHAUSTED", "message": str(exc)}), 409
     except Exception as exc:  # noqa: BLE001
         return _error("HOLD_BEGIN_FAILED", exc)
 
@@ -84,6 +93,9 @@ def hold_commit():
     try:
         result = issue_command("hold_commit", {}, wait=True, timeout=30)
         return jsonify(ok=True, **(result or {}))
+    except OrderNoExhausted as exc:
+        return jsonify(ok=False, error={
+            "code": "ORDER_NO_EXHAUSTED", "message": str(exc)}), 409
     except Exception as exc:  # noqa: BLE001
         return _error("HOLD_COMMIT_FAILED", exc)
 
@@ -95,6 +107,49 @@ def hold_rollback():
         return jsonify(ok=True, **(result or {}))
     except Exception as exc:  # noqa: BLE001
         return _error("HOLD_ROLLBACK_FAILED", exc)
+
+
+# ---------------------------------------------------------------------------
+# Order numbering floor
+# ---------------------------------------------------------------------------
+
+@app.post("/api/numbering/floor")
+@app.post("/api/order-number/floor")
+def numbering_floor():
+    """Register the highest SO number seen on a financial receipt.
+
+    The floor is only ever raised: a lower submission is accepted as a no-op
+    and the currently effective floor is returned.  Concurrent submissions are
+    serialised on the counter row, so the effective floor is their maximum.
+    It is stored in PostgreSQL, hence restarts keep displaying/using it.
+
+    Body: ``{"order_no": "SO000000201234"}``.  ``floor`` / ``value`` / ``max_no``
+    are accepted as aliases for convenience.
+    """
+    body = request.get_json(silent=True) or {}
+    raw = None
+    for key in ("order_no", "floor", "floor_order_no", "value", "max_no"):
+        if body.get(key) not in (None, ""):
+            raw = body[key]
+            break
+    try:
+        value = parse_order_no(raw)
+    except InvalidOrderNo as exc:
+        return jsonify(ok=False, error={
+            "code": "INVALID_ORDER_NO", "message": str(exc)}), 400
+    try:
+        result = register_floor(value)
+    except Exception as exc:  # noqa: BLE001
+        return _error("FLOOR_REGISTER_FAILED", exc)
+
+    result["ok"] = True
+    result["message"] = (
+        f"发号下限已提升至 {result['floor_order_no']}"
+        f"（原下限 {result['previous_floor_order_no']}），此后新号均大于该下限"
+        if result["raised"] else
+        f"提交号 {format_order_no(value)} 未高于当前下限 "
+        f"{result['floor_order_no']}，下限只升不降，保持不变")
+    return jsonify(result)
 
 
 @app.post("/api/orders")
@@ -109,27 +164,24 @@ def create_quick_order():
         # A brand-new connection with autocommit=False: psycopg2 starts a
         # fresh transaction here, fully independent from the held demo tx and
         # from any CIC session.  commit() below makes the order durable.
+        # The counter row is only touched by a short UPDATE that is committed
+        # with this insert; the held transaction never locks it.
         conn = connect(app_name="web-quick-order")
         cur = conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO orders(order_no, customer_name, amount, status)
-            VALUES ('SO' || lpad(nextval('orders_id_seq')::text, 12, '0'),
-                    %s, %s, 'created')
-            RETURNING id, order_no, amount::float8, customer_name,
-                      status, created_at::text
-            """,
-            (customer, amount),
-        )
-        oid, order_no, amt, cname, status, created_at = cur.fetchone()
+        order = insert_order(cur, customer, amount, "created")
         # Explicit commit: this must succeed even while CIC waits for old tx.
         conn.commit()
         elapsed_ms = round((time.time() - started) * 1000, 1)
-        return jsonify(ok=True, order={
-            "id": oid, "order_no": order_no, "amount": amt,
-            "customer_name": cname, "status": status,
-            "created_at": created_at,
-        }, elapsed_ms=elapsed_ms)
+        return jsonify(ok=True, order=order, elapsed_ms=elapsed_ms)
+    except OrderNoExhausted as exc:
+        # Nothing was inserted: allocation refuses before the INSERT.
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+        return jsonify(ok=False, error={
+            "code": "ORDER_NO_EXHAUSTED", "message": str(exc)}), 409
     except Exception as exc:  # noqa: BLE001
         if conn is not None:
             try:
@@ -322,6 +374,8 @@ def issue_command(cmd: str, params: dict, wait: bool = True,
             status, result, error = cur.fetchone()
             if status in ("done", "failed", "canceled"):
                 if status != "done":
+                    if result and result.get("code") == "ORDER_NO_EXHAUSTED":
+                        raise OrderNoExhausted(error or "订单号已用尽")
                     raise RuntimeError(error or f"command {cid} {status}")
                 return {"id": cid, **(result or {})}
             time.sleep(0.15)

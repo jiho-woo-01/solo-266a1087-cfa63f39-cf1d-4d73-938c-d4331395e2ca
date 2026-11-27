@@ -79,13 +79,55 @@
   });
   withButton("btn-hold-commit", "holdCommit", function () {
     return api("/api/hold/commit", {}).then(function (d) {
-      toast("暂留订单已提交，其它等待中的建索引流程将继续推进", "success");
+      var r = d && d.renumbered;
+      if (r) {
+        showHoldReceipt(
+          "⚠️ 暂留订单提交时，原号不高于发号下限（" + esc(r.floor_order_no) +
+          "），已换号后入库：<br>原号 <strong data-testid='renumber-old'>" +
+          esc(r.old_order_no) + "</strong> → 新号 <strong data-testid='renumber-new'>" +
+          esc(r.new_order_no) + "</strong>"
+        );
+        toast("暂留订单已换号提交：" + r.old_order_no + " → " + r.new_order_no, "info");
+      } else {
+        showHoldReceipt("✅ 暂留订单已提交，其它等待中的建索引流程将继续推进" +
+          (d && d.order_no ? "（订单号 " + esc(d.order_no) + "）" : ""));
+        toast("暂留订单已提交，其它等待中的建索引流程将继续推进", "success");
+      }
       return d;
+    }).catch(function (err) {
+      if (err.code === "ORDER_NO_EXHAUSTED") {
+        showHoldReceipt("❌ " + esc(err.message));
+      }
+      throw err;
     });
   });
   withButton("btn-hold-rollback", "holdRollback", function () {
     return api("/api/hold/rollback", {}).then(function (d) {
       toast("暂留事务已回滚，未提交订单已撤销", "info");
+      return d;
+    });
+  });
+
+  function showHoldReceipt(html) {
+    var old = $("hold-receipt");
+    if (old) old.remove();
+    var box = document.createElement("div");
+    box.id = "hold-receipt";
+    box.className = "hold-receipt";
+    box.setAttribute("data-testid", "hold-receipt");
+    box.innerHTML = html;
+    $("hold-panel").insertAdjacentElement("afterend", box);
+  }
+
+  withButton("btn-floor-set", "floorSet", function () {
+    var input = $("floor-input");
+    var value = (input.value || "").trim();
+    if (!value) {
+      toast("请填写财务回单上最大的 SO 订单号", "error");
+      return Promise.reject(new Error("请填写财务回单上最大的 SO 订单号"));
+    }
+    return api("/api/numbering/floor", { order_no: value }).then(function (d) {
+      if (d.raised) input.value = "";
       return d;
     });
   });
@@ -152,6 +194,7 @@
     renderPhase(s);
     renderMeta(s);
     renderHold(s);
+    renderNumbering(s);
     renderBuild(s);
     renderBlockers(s);
     renderCommands(s);
@@ -232,6 +275,30 @@
     }
   }
 
+  function renderNumbering(s) {
+    var n = s.numbering;
+    var panel = $("floor-panel");
+    var btn = $("btn-floor-set");
+    if (!n) {
+      panel.innerHTML = "尚未读取到发号状态";
+      return;
+    }
+    btn.disabled = !!actionPending.floorSet || n.exhausted;
+    var floorValue = Number(n.floor_value || 0);
+    panel.innerHTML =
+      '<div class="kv">' +
+      "<dt>当前下限</dt><dd><strong data-testid='floor-value'>" + esc(n.floor_order_no) +
+        "</strong>（" + (floorValue ? "登记于 " + esc(n.floor_updated_text || "—") : "尚未登记 · 保留库中现有最大号") + "）</dd>" +
+      "<dt>已发出最大号</dt><dd><code>" + esc(n.last_order_no) + "</code></dd>" +
+      "<dt>下一个号</dt><dd>" + (n.exhausted
+        ? "<span class='flag-bad'>已用尽</span>（提示“发号失败”，新订单不入库）"
+        : "<code data-testid='floor-next'>" + esc(n.next_order_no) + "</code>") + "</dd>" +
+      "<dt>号码格式</dt><dd><code>" + esc(n.prefix) + "</code> + " + esc(n.digits) +
+        " 位数字，最大 <code>" + esc(n.max_order_no) + "</code></dd>" +
+      "<dt>规则</dt><dd>下限只升不降；并发登记取最大值；重启后继续显示并使用；登记不被暂留事务阻挡</dd>" +
+      "</div>";
+  }
+
   function renderBuild(s) {
     var b = s.build, panel = $("build-panel");
     if (b) {
@@ -294,7 +361,8 @@
 
   var CMD_LABELS = {
     hold_begin: "开启暂留事务", hold_commit: "提交暂留订单", hold_rollback: "回滚暂留订单",
-    index_create: "发起建索引", index_cleanup: "清理无效索引"
+    index_create: "发起建索引", index_cleanup: "清理无效索引",
+    numbering_floor: "登记发号下限"
   };
 
   function renderCommands(s) {
@@ -316,6 +384,8 @@
           if (r.created) bits.push("创建成功");
           if (r.cleaned) bits.push("残留已删除");
           if (r.held) bits.push("已暂留订单 " + (r.order && r.order.order_no));
+          if (r.renumbered) bits.push("提交换号 " + r.renumbered.old_order_no +
+            " → " + r.renumbered.new_order_no);
           if (r.committed) bits.push("已提交");
           if (r.rolled_back) bits.push("已回滚");
           if (r.pid) bits.push("PID " + r.pid);

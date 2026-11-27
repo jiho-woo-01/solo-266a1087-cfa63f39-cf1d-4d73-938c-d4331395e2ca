@@ -72,3 +72,25 @@ CREATE TABLE IF NOT EXISTS ops_meta (
     value      JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- ----------------------------------------------------------------------------
+-- 订单发号状态（单行）。floor_no = 值班员登记的发号下限，只会升高；
+-- last_no = 已发出的最大号。两者都持久化，重启后照常显示并使用。
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ops_order_number (
+    id               SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    floor_no         BIGINT NOT NULL DEFAULT 0
+                     CHECK (floor_no BETWEEN 0 AND 999999999999),
+    last_no          BIGINT NOT NULL DEFAULT 0
+                     CHECK (last_no BETWEEN 0 AND 999999999999),
+    floor_updated_at TIMESTAMPTZ,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 首次初始化：从库中已有 SO 号取最大值作为 last_no，避免重复发号。
+-- 注意示例数据最大单号就是 SO000000200000，若真实回单号更大，请在运维页登记发号下限。
+INSERT INTO ops_order_number (id, floor_no, last_no)
+SELECT 1, 0,
+       (SELECT COALESCE(max(substring(order_no FROM 3)::BIGINT), 0)
+          FROM orders WHERE order_no ~ '^SO[0-9]{12}$')
+ON CONFLICT (id) DO NOTHING;

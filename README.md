@@ -25,6 +25,44 @@ docker compose exec db psql -U orders -d ordersdb -c \
   "SELECT c.relname, i.indisvalid, i.indisready
      FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
     WHERE c.relname='idx_orders_created_at';"
+docker compose exec db psql -U orders -d ordersdb -c \
+  "SELECT floor_no, last_no, floor_updated_at FROM ops_order_number;"
+```
+
+## 发号下限（订单库从旧备份恢复后防重号）
+
+订单库从旧备份恢复后，财务回单上可能有库里缺失的订单号；若继续按库内最大值发号，
+就会和回单号冲突。操作页「发号下限」区块让值班员填写**回单上最大的 SO 订单号**，
+登记后所有新发出的号都严格大于该下限。
+
+- **格式**：沿用 `SO` + 12 位数字，例如 `SO000000201234`；输入时可以省略 `SO`
+  或前导零（`201234`），服务端统一按 SO + 12 位格式化展示。
+- **只升不降**：提交低于当前下限的号不会降低下限，接口照常返回当前生效下限并提示。
+- **并发登记取最大值**：登记与发号都在单行 `ops_order_number` 上原子完成
+  （`FOR UPDATE` / `GREATEST`），并发提交的多个下限最终生效的是最大值。
+- **重启后继续生效**：下限、已发出最大号都存在 PostgreSQL 的 `ops_order_number`
+  单行表里，`docker compose restart web`（或 worker）后页面照常显示并继续使用。
+- **不被暂留事务阻挡**：下限登记只锁 `ops_order_number` 一行，暂留事务从不碰这一行，
+  因此即使有 `idle in transaction` 的暂留事务，登记也立即成功；快单（另开事务写入）
+  同样毫秒级提交。
+- **下限生效后**：新开启的暂留事务，以及随后入库的快单与暂留订单，都用高于下限的号。
+- **已暂留订单提交**：若其原号不高于（后来登记的）下限，提交时自动换号再入库，
+  提交回执里给出 `原号 → 新号`（页面回执、操作记录、`ops_command.result.renumbered`
+  均可看到；`orders` 表中该行存的是新号）。
+- **号码用尽**：12 位数字用完后，发号失败（`409 ORDER_NO_EXHAUSTED`，提示
+  “发号失败…本次订单未入库”），本次订单不会入库；暂留订单在提交阶段失败时会回滚，
+  同样不落库。
+
+命令行验证：
+
+```bash
+# 登记下限（只升不降，重复/更低提交为无操作）
+curl -s -X POST http://localhost:8000/api/numbering/floor \
+     -H 'Content-Type: application/json' -d '{"order_no":"SO000000201234"}'
+
+# 另开事务写入并提交，观察返回的 order_no 一定 > 下限
+curl -s -X POST http://localhost:8000/api/orders \
+     -H 'Content-Type: application/json' -d '{}'
 ```
 
 ## 推荐验收路径（对应需求）
@@ -74,10 +112,12 @@ docker compose exec db psql -U orders -d ordersdb -c \
           PostgreSQL 16  <──轮询/NOTIFY── worker（持有暂留事务、CIC 构建、清理连接）
 ```
 
-- `app/web.py`：页面与 JSON API、状态对账入口、直接提交的短事务订单。
-- `app/common.py`：**数据库实况 → 统一状态** 的对账逻辑（phase 判定、阻挡事务识别）。
-- `app/worker.py`：执行 `hold_begin/commit/rollback`、`index_create`、`index_cleanup`。
-- `db/init.sql`：`orders` 示例数据与 `ops_command / ops_hold / ops_meta` 辅助表。
+- `app/web.py`：页面与 JSON API、状态对账入口、直接提交的短事务订单、发号下限登记。
+- `app/common.py`：**数据库实况 → 统一状态** 的对账逻辑（phase 判定、阻挡事务识别），
+  以及 SO 发号（`ops_order_number` 下限/发号、输入解析、用尽判定）。
+- `app/worker.py`：执行 `hold_begin/commit/rollback`、`index_create`、`index_cleanup`；
+  暂留订单提交时按下限判断是否需要换号。
+- `db/init.sql`：`orders` 示例数据与 `ops_command / ops_hold / ops_meta / ops_order_number` 辅助表。
 
 状态阶段 `phase`：`absent | building | waiting_old_tx | cleaning | invalid | ready`。
 
@@ -89,9 +129,10 @@ docker compose exec db psql -U orders -d ordersdb -c \
 | GET | `/api/health` | 健康检查 |
 | GET | `/api/status` | 数据库实况全量状态（索引/构建会话/暂留事务/阻挡者/操作记录） |
 | POST | `/api/hold/begin` | 开启事务并写入一笔订单，保持不提交（由 worker 持有） |
-| POST | `/api/hold/commit` | 提交暂留订单，旧事务结束 |
+| POST | `/api/hold/commit` | 提交暂留订单，旧事务结束；原号不高于下限时换号，回执列出原号/新号（号用尽则回滚不入库） |
 | POST | `/api/hold/rollback` | 回滚暂留订单 |
-| POST | `/api/orders` | **另开新事务**写入并立即提交一笔订单 |
+| POST | `/api/orders` | **另开新事务**写入并立即提交一笔订单（号 > 发号下限）；号用尽 `409 ORDER_NO_EXHAUSTED` |
+| POST | `/api/numbering/floor` | 登记发号下限（只升不降，并发取最大）；非法号 `400 INVALID_ORDER_NO` |
 | POST | `/api/index/create` | 发起 CIC；构建中重复调用返回 `reused:true` |
 | POST | `/api/index/retry` | 重试；残留未清理时 `409 CLEANUP_REQUIRED` |
 | POST | `/api/index/cancel` | `pg_cancel_backend` 取消在途构建 |
